@@ -1,0 +1,38 @@
+name: NEXA Evolution Worker
+# Builds NEXA's self-evolution sandboxes and approved releases. Work comes from NEXA's server; this repo holds only
+# the worker. The server checks GitHub's signed OIDC token of THIS workflow on main, so no secrets are stored here.
+# NEXA's server starts this workflow itself (workflow_dispatch) as soon as work is queued — up to 3 builders run in
+# parallel, each one takes one task at a time. The schedule is only a backup.
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: nexa-gradle-${{ runner.os }}-v2-${{ github.run_id }}
+          restore-keys: |
+            nexa-gradle-${{ runner.os }}-v2-
+      - name: Work on NEXA's evolution queue
+        env:
+          NEXA_API: https://nexa-brain-nexa-4f99.vercel.app
+          EVO_GRADLE: ./gradlew --daemon --build-cache --parallel
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g
+        run: python3 tools/evo_worker.py
