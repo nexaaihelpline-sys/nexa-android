@@ -12,6 +12,7 @@ child process WITHOUT the worker's identity tokens, so the code being built can'
 """
 import hashlib
 import io
+import base64
 import json
 import os
 import re
@@ -74,6 +75,12 @@ def call(method, path, body=None, raw=None, timeout=300, tries=3):
         time.sleep(5 * (i + 1))
 
 
+def fetch_raw(path, timeout=300):
+    req = urllib.request.Request(API + path, headers={"Authorization": auth()})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(), dict(r.headers)
+
+
 def download(name, dest):
     req = urllib.request.Request(API + "/v1/evo/w/file/" + name, headers={"Authorization": auth()})
     with urllib.request.urlopen(req, timeout=600) as r, open(dest, "wb") as f:
@@ -120,7 +127,21 @@ def llm(role, system, prompt, max_tokens=24000):
         r = call("POST", "/v1/evo/w/llm", body, timeout=290, tries=2)
     if r.get("finish") == "MAX_TOKENS":
         log("model output hit its token limit")
+    tried = r.get("tried") or []
+    LLM_STATE["quota_out"] = not str(r.get("model", "")).startswith("gemini") and sum(":429" in t for t in tried) >= 2
     return r["text"], r.get("model", "?")
+
+
+LLM_STATE = {"quota_out": False}
+
+
+class Deferred(Exception):
+    """The task was handed back to the server to run after the daily AI quota reset."""
+
+
+def defer(tid, reason):
+    call("POST", "/v1/evo/w/defer", {"task_id": tid, "reason": reason}, timeout=60)
+    raise Deferred(reason)
 
 
 # ---------------------------------------------------------------- workspace
@@ -131,7 +152,7 @@ def sh(cmd, cwd, timeout=3600, env=None):
 
 def safe_env():
     """Environment for building AI-written code: no worker identity, no GitHub token."""
-    drop = {"EVO_OWNER_KEY", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN",
+    drop = {"EVO_OWNER_KEY", "EVO_GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN",
             "ACTIONS_RESULTS_URL", "ACTIONS_CACHE_URL", "ACTIONS_RUNTIME_URL"}
     return {k: v for k, v in os.environ.items() if k not in drop}
 
@@ -448,6 +469,9 @@ def grep_uses(ws, symbols, limit=60):
     return "\n".join(out)[:12000]
 
 
+HEALS = [0]      # self-fixes in the current task (shown in the report)
+
+
 def heal(tid, ws, req, touched, clock, sid, rounds, label):
     """Fast self-heal loop on compile errors (compile only — seconds, not minutes)."""
     for rnd in range(1, rounds + 1):
@@ -460,6 +484,7 @@ def heal(tid, ws, req, touched, clock, sid, rounds, label):
                      f"then the edit blocks. The DEFINITIONS files show the real signatures — use them, don't guess.\n\nFILES:\n"
                      f"{read_files(ws, list(dict.fromkeys(error_files(detail, ws) + sorted(touched) + definition_files(detail, ws))), 220_000)}", 40000)
         a, _, t2 = apply_edits(ws, fix); touched |= t2
+        HEALS[0] += 1
         if a:
             ok2, _ = quick_compile(ws, f"-Pevo.sandbox={sid}")
             if ok2:
@@ -478,10 +503,12 @@ def develop(task, sandbox, history, versions):
     tid, sid = task["id"], task["sandbox_id"]
     ws = Path(f"/tmp/ws-{tid}")
     t_start = time.time()
+    HEALS[0] = 0
     progress(tid, "Sandbox ka code la rahi hoon")
     prepare(ws, sandbox["head_snap"], "evo-deps.tar.gz")
     load_lessons()
     parent = sandbox["head_snap"]
+    base_sha = sh("git rev-parse HEAD", ws)[1].strip()
     progress(tid, "Apne code ko samajh rahi hoon (project map)")
     pmap = project_map(ws)
     req = task["request"]
@@ -512,10 +539,15 @@ def develop(task, sandbox, history, versions):
     uses = grep_uses(ws, plan.get("grep") or [])
     steps = [str(x) for x in (plan.get("steps") or [req])]
     phases = chunks(steps, 3) if size == "large" and len(steps) > 4 else [steps]
+    if LLM_STATE["quota_out"] and size in ("medium", "large"):
+        defer(tid, f"({size} kaam hai — kamzor backup AI se nahi banaungi, quality kharab hogi)")
     progress(tid, f"Plan taiyar ({size}, {len(steps)} steps, {len(phases)} phase): {plan.get('title', '')[:70]}{clock.tag()}", json.dumps(plan)[:3000])
     touched, applied_total, fix_log = set(), 0, []
     rules = RULES + relevant_lessons(req + " " + " ".join(steps))
+    good_phase, good_sha = 0, ""
     for pi, phase in enumerate(phases, 1):
+        if pi > 1 and LLM_STATE["quota_out"] and good_phase >= 1:
+            log("AI quota ran out mid-task — keeping the finished parts"); break
         label = f"Phase {pi}/{len(phases)}" if len(phases) > 1 else "Code"
         progress(tid, f"{label}: code likh rahi hoon{clock.tag()}")
         cur = read_files(ws, list(dict.fromkeys(read + sorted(touched))))
@@ -532,7 +564,10 @@ def develop(task, sandbox, history, versions):
             a2, failed, t2 = apply_edits(ws, retry); applied += a2; touched |= t2
         applied_total += applied
         ok, detail = heal(tid, ws, req, touched, clock, sid, fix_rounds if len(phases) == 1 else 3, label)
-        if not ok:
+        if ok:     # checkpoint: this part compiles — if a later part fails, this much can still become a version
+            sh(f"git add -A && git -c user.email=evo@nexa -c user.name=NEXA commit -qm 'phase {pi}' --allow-empty", ws)
+            good_phase, good_sha = pi, sh("git rev-parse HEAD", ws)[1].strip()
+        else:
             fix_log.append(detail[:1500])
     if applied_total == 0:
         raise RuntimeError("Model ne koi bhi lagu hone layak change nahi diya. Request thoda aur detail mein likho.")
@@ -542,7 +577,7 @@ def develop(task, sandbox, history, versions):
             break
         progress(tid, f"Apna code khud review kar rahi hoon{clock.tag()}")
         sh("git add -A", ws)
-        _, d = sh("git -c core.quotepath=off diff --cached -- . ':(exclude)app/src/debug/res/values/evo_sandbox.xml'", ws)
+        _, d = sh(f"git -c core.quotepath=off diff --cached {base_sha} -- . ':(exclude)app/src/debug/res/values/evo_sandbox.xml'", ws)
         rv, _ = llm("fix", rules, f"REVIEW your own change for: \"{req}\"\nACCEPTANCE: {json.dumps(plan.get('acceptance', []), ensure_ascii=False)}\n\n"
                     f"DIFF:\n{d[:60000]}\n\nCheck: is every part of the request really implemented and reachable by the user (UI wired, "
                     "navigation, permissions, persistence)? Any placeholder, TODO, fake data, unused code, main-thread heavy work, unescaped "
@@ -571,13 +606,27 @@ def develop(task, sandbox, history, versions):
             record_lesson(detail, fix)
         else:
             fix_log.append("fix produced no applicable edits: " + "; ".join(x[:200] for x in f2))
+    rest = []
+    if not ok and len(phases) > 1 and good_phase >= 1:
+        progress(tid, f"Poora feature pass nahi hua — pehle {good_phase} hisson ka version bana rahi hoon{clock.tag()}")
+        sh(f"git reset -q --hard {good_sha} && git clean -fdq app/src", ws)
+        ok, total, nfail, detail, apk = build(ws, f"-Pevo.sandbox={sid}")
+        if ok:
+            rest = [st for ph in phases[good_phase:] for st in ph]
     if not ok:
         raise RuntimeError(f"Build/test theek nahi ho paaya ({int((time.time() - t_start) / 60)} min, {len(fix_log)} koshish). Aakhri error:\n" + detail[:3000])
+    shots = 0
+    if not clock.over(1.4):
+        try:
+            shots = capture_shots(tid, ws, req, plan, touched, sid, base_sha)
+        except Exception as e:  # noqa: BLE001
+            log(f"screenshots skipped: {str(e)[:200]}")
+        sh("rm -f app/src/test/java/ai/nexa/beyond/evoshots/EvoShotTest.kt", ws)
     mins = int((time.time() - t_start) / 60) + 1
     progress(tid, f"Build pass ✓ ({total} tests) — version pack kar rahi hoon")
     sh("git add -A", ws)
-    _, diff = sh("git -c core.quotepath=off diff --cached -- . ':(exclude)app/src/debug/res/values/evo_sandbox.xml'", ws)
-    _, stat = sh("git diff --cached --stat -- . ':(exclude)app/src/debug/res/values/evo_sandbox.xml'", ws)
+    _, diff = sh(f"git -c core.quotepath=off diff --cached {base_sha} -- . ':(exclude)app/src/debug/res/values/evo_sandbox.xml'", ws)
+    _, stat = sh(f"git diff --cached --stat {base_sha} -- . ':(exclude)app/src/debug/res/values/evo_sandbox.xml'", ws)
     sec = security_scan(diff)
     snap_path, snap = snapshot(ws)
     upload(snap_path, snap, "snapshot")
@@ -585,16 +634,136 @@ def develop(task, sandbox, history, versions):
     apk_name = f"sbx{sid}-v{n}-{snap[4:12]}.apk"
     apk_sha = upload(apk, apk_name, "sandbox_apk")
     progress(tid, "Report likh rahi hoon")
-    report, _ = llm("summary", "You write NEXA's upgrade report for its owner (a Class 10 student) in simple Hinglish, markdown.",
-        f"Task: {req}\nPlan: {json.dumps(plan, ensure_ascii=False)[:4000]}\nFiles changed:\n{stat[-3000:]}\nDiff (part):\n{diff[:30000]}\n"
-        f"Tests: {total} passed, 0 failed. Auto-fix rounds needed: {len(fix_log)}.\nSecurity: {sec}\n\n"
-        "Write: ## Kya naya bana, ## Kya badla, ## Naye functions/files, ## Tests, ## Security, ## Abhi ki limits (honest), "
-        "## Sandbox mein kaise test karein (step by step). Max 350 words. Never claim anything not in the diff.", 3000)
-    summary = (plan.get("title") or req[:80]) + f" — {len(touched)} files, {total} tests pass, {mins} min"
+    report, _ = llm("summary", "You write NEXA's upgrade report for its owner: a Class 10 student who is NOT a programmer and reads on "
+        "a phone. Very simple Roman Hinglish — ONLY English letters, never Devanagari, in every line including the steps. STRICT: no file names, no class/function/variable names, no code, no technical words "
+        "(API, WorkManager, StateFlow, polling, boilerplate, Kotlin, Gradle, unit test, edge case...). Describe only what the owner "
+        "will SEE and DO inside the NEXA app. Never claim anything that is not in the diff.",
+        f"Task: {req}\nPlan: {json.dumps(plan, ensure_ascii=False)[:4000]}\nFiles changed (for you only, don't list them):\n{stat[-3000:]}\n"
+        f"Diff (part):\n{diff[:30000]}\nChecks: {total} passed, 0 failed. Security scan: {sec}\n"
+        + (f"PARTIAL: only the first {good_phase} of {len(phases)} parts are in this version; the rest is queued as the next task. "
+           "Say this honestly in 'Abhi ki kami'.\n" if rest else "") + "\n"
+        "Format exactly:\n✨ **Kya naya hai** — 2-4 short bullets\n📱 **Kaise try karein** — 2-4 numbered steps inside the NEXA "
+        "sandbox app (never mention Android Studio or a computer)\n⚠️ **Abhi ki kami** — 1-2 honest bullets\n✅ **Jaanch** — one line "
+        f"like 'Saare {total} checks pass hue, koi security problem nahi mila.'\nMax 130 words.", 1500)
+    report = re.sub(r"`?\b[\w/.-]+\.(kt|kts|xml|java|py|gradle)\b`?", "", report)
+    summary = (plan.get("title") or req[:80]) + (f" (hissa {good_phase}/{len(phases)})" if rest else "") + f" — {total} checks pass, {mins} min"
     call("POST", "/v1/evo/w/done", {"task_id": tid, "ok": True, "snap": snap, "parent_snap": parent, "summary": summary,
-                                    "report": report + "\n\n**Security:** " + " ".join(sec) +
-                                    f"\n\n_Size: {size} · time: {mins} min · auto-fixes: {len(fix_log)} · model: {model}_",
+                                    "report": report + f"\n\n_⏱️ {mins} min mein bana · {len(fix_log) + HEALS[0]} baar khud galti theek ki"
+                                              + (f" · 📸 {shots} screenshot" if shots else "") + "_",
                                     "diff": diff[:300000], "tests_total": total, "tests_failed": 0, "apk": apk_name, "apk_sha": apk_sha})
+    if rest:
+        call("POST", "/v1/evo/w/followup", {"task_id": tid, "text": f"{req}\n\nPichhle version mein pehle {good_phase} hisse ban chuke hain. "
+                                             "Ab sirf ye baaki steps banao:\n- " + "\n- ".join(rest)}, timeout=60)
+
+
+# ---------------------------------------------------------------- before/after screenshots
+SHOT_TEST = "app/src/test/java/ai/nexa/beyond/evoshots/EvoShotTest.kt"
+
+
+def _run_shots(ws, out_dir, sid=None):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    env = {**safe_env(), "NEXA_SHOTS": str(out_dir)}
+    extra = f"-Pevo.sandbox={sid}" if sid else ""
+    code, out = sh(f"{GRADLE} -q --console=plain testDebugUnitTest --tests 'ai.nexa.beyond.evoshots.EvoShotTest' {extra}",
+                   ws, timeout=1500, env=env)
+    errs = [l for l in out.splitlines() if l.startswith("e: ") or "FAILED" in l or "Exception" in l]
+    return sorted(out_dir.glob("*.png")), "\n".join(errs[:40]) or out[-3000:]
+
+
+def capture_shots(tid, ws, req, plan, touched, sid, base_sha):
+    """Renders the changed screens with fake data, once on the NEW code and once on the code before this task, and
+    sends the pictures to the owner's report ("Pehle" / "Ab"). Skipped when no screen code changed."""
+    ui = [f for f in sorted(touched) if f.endswith(".kt") and "/ui/" in f and "/test/" not in f]
+    if not ui or not (ws / "app/src/test/java/ai/nexa/beyond/evoshots/EvoShot.kt").exists():
+        return 0
+    progress(tid, "Naye screen ki photo le rahi hoon (pehle / ab)")
+    helper = (ws / "app/src/test/java/ai/nexa/beyond/evoshots/EvoShot.kt").read_text("utf-8")
+    prompt = (f"The owner asked: \"{req}\". You changed these UI files:\n{read_files(ws, ui[:5], 90_000)}\n\nHELPER (already exists):\n{helper}\n\n"
+              "Write the COMPLETE file app/src/test/java/ai/nexa/beyond/evoshots/EvoShotTest.kt: package ai.nexa.beyond.evoshots, "
+              "`class EvoShotTest : EvoShotBase()` with 1-3 `@Test fun` that each call `EvoShot.capture(\"short_name\") { ... }` showing the "
+              "changed/new UI as the owner would see it. Use ONLY composables that are public/internal in the files above, with FAKE sample "
+              "data (no network, no database, no ViewModel that needs Android services, no navigation controller; pass simple lambdas). "
+              "If a screen needs a ViewModel, render its smaller stateless pieces instead. Answer with ONLY the Kotlin file, no fences.")
+    test, _ = llm("code", "You write tiny Robolectric screenshot tests for a Jetpack Compose app. Output only Kotlin code.", prompt, 6000)
+    test = re.sub(r"^```\w*\n|\n```\s*$", "", test.strip())
+    (ws / SHOT_TEST).parent.mkdir(parents=True, exist_ok=True)
+    (ws / SHOT_TEST).write_text(test, "utf-8")
+    after = Path(f"/tmp/shots-{tid}/after")
+    pngs, err = _run_shots(ws, after, sid)
+    if not pngs:
+        fix, _ = llm("fix", "Fix this Kotlin screenshot test so it compiles and runs. Output only the full corrected Kotlin file.",
+                     f"TEST:\n{(ws / SHOT_TEST).read_text('utf-8')}\n\nERRORS:\n{err[:6000]}\n\nFILES:\n{read_files(ws, ui[:5] + definition_files(err, ws), 90_000)}", 6000)
+        (ws / SHOT_TEST).write_text(re.sub(r"^```\w*\n|\n```\s*$", "", fix.strip()), "utf-8")
+        pngs, err = _run_shots(ws, after, sid)
+    if not pngs:
+        log("screenshot test did not run: " + err[:300])
+        return 0
+    # "before": same test on the code as it was before this task (missing composables simply mean no 'before' picture)
+    before_dir, base_ws = Path(f"/tmp/shots-{tid}/before"), Path(f"/tmp/wsb-{tid}")
+    sh(f"rm -rf {base_ws} && git worktree add -q -f {base_ws} {base_sha}", ws)
+    before = []
+    if (base_ws / "gradlew").exists():
+        os.chmod(base_ws / "gradlew", 0o755)
+        (base_ws / SHOT_TEST).parent.mkdir(parents=True, exist_ok=True)
+        (base_ws / SHOT_TEST).write_text((ws / SHOT_TEST).read_text("utf-8"), "utf-8")
+        before, _ = _run_shots(base_ws, before_dir, sid)
+    sh(f"git worktree remove -f {base_ws}", ws)
+    sent = 0
+    for label, files in (("after", pngs), ("before", before)):
+        for f in files[:3]:
+            data = f.read_bytes()
+            if len(data) > 1_400_000:
+                continue
+            call("POST", "/v1/evo/w/shot", {"task_id": tid, "name": f.stem, "label": label,
+                                            "png_b64": base64.b64encode(data).decode()}, timeout=90)
+            sent += 1
+    return sent
+
+
+# ---------------------------------------------------------------- weekly encrypted backup (GitHub runs only)
+def backup_if_due(hk):
+    tok, repo = os.environ.get("EVO_GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
+    if not (hk or {}).get("backup_due") or not tok or not repo:
+        return
+    log("weekly backup")
+    blob, headers = fetch_raw("/v1/evo/w/backup")
+    name = time.strftime("nexa-%Y%m%d-%H%M.bin")
+    gh = lambda m, path, body=None: _gh(m, f"https://api.github.com/repos/{repo}{path}", tok, body)  # noqa: E731
+    st, ref = gh("GET", "/git/ref/heads/nexa-backups")
+    if st == 404:
+        st, main = gh("GET", "/git/ref/heads/main")
+        gh("POST", "/git/refs", {"ref": "refs/heads/nexa-backups", "sha": main["object"]["sha"]})
+    st, _ = gh("PUT", f"/contents/backups/{name}", {"message": f"NEXA backup {name}", "branch": "nexa-backups",
+                                                     "content": base64.b64encode(blob).decode()})
+    if st not in (200, 201):
+        log(f"backup push failed {st}"); return
+    st, items = gh("GET", "/contents/backups?ref=nexa-backups")
+    if st == 200 and isinstance(items, list):
+        for it in sorted(items, key=lambda x: x["name"])[:-8]:      # keep the newest 8
+            gh("DELETE", f"/contents/backups/{it['name']}", {"message": "old backup", "sha": it["sha"], "branch": "nexa-backups"})
+    call("POST", "/v1/evo/w/backup/done", {"name": name, "size": len(blob)}, timeout=60)
+    log(f"backup stored: {name} ({len(blob)} bytes)")
+
+
+def _gh(method, url, tok, body=None):
+    req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
+                                          "Content-Type": "application/json", "User-Agent": "NEXA-Evolution"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+
+
+def housekeep():
+    try:
+        return call("POST", "/v1/evo/w/housekeep", {}, timeout=60, tries=2)
+    except Exception as e:  # noqa: BLE001
+        log(f"housekeep failed: {str(e)[:120]}")
+        return {}
+
 
 
 def _replace_tree(ws, snap):
@@ -674,7 +843,14 @@ def release(task, rel):
 
 
 def main():
+    if "--backup-only" in sys.argv:          # separate workflow step: the only place the repo token exists
+        try:
+            backup_if_due(housekeep())
+        except Exception as e:  # noqa: BLE001
+            log(f"backup failed: {str(e)[:200]}")
+        return 0
     idle_until = START + IDLE_WAIT
+    housekeep()
     while time.time() - START < MAX_RUN - NEED_FOR_TASK or (MAX_RUN > 4 * 3600 and time.time() - START < MAX_RUN):
         try:
             c = call("POST", "/v1/evo/w/claim", {}, timeout=60)
@@ -698,6 +874,8 @@ def main():
                 develop(t, c["sandbox"], c.get("history") or [], c.get("versions") or [])
         except Cancelled:
             log("cancelled by owner")
+        except Deferred as e:
+            log(f"deferred until the AI quota resets: {e}")
         except Exception as e:  # noqa: BLE001
             log(f"task failed: {type(e).__name__}")
             try:
@@ -705,6 +883,7 @@ def main():
             except Exception:  # noqa: BLE001
                 pass
         idle_until = time.time() + IDLE_WAIT
+        housekeep()
 
 
 if __name__ == "__main__":
