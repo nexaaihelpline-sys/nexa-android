@@ -2,14 +2,15 @@ name: NEXA Evolution Worker
 # Builds NEXA's self-evolution sandboxes and approved releases. Work comes from NEXA's server; this repo holds only
 # the worker. The server checks GitHub's signed OIDC token of THIS workflow on main, so no secrets are stored here.
 # NEXA's server starts this workflow itself (workflow_dispatch) as soon as work is queued — up to 3 builders run in
-# parallel, each one takes one task at a time. The schedule is only a backup.
+# parallel, each one takes one task at a time. The schedule is only a rare backup (every 6 h) so the free database can
+# sleep when there is no work; a builder with nothing to do exits after ~90 s.
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "17 */6 * * *"
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write      # only for the weekly encrypted database backup (branch nexa-backups); AI-built code never sees the token
   id-token: write
 
 jobs:
@@ -18,6 +19,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -30,9 +33,17 @@ jobs:
           key: nexa-gradle-${{ runner.os }}-v2-${{ github.run_id }}
           restore-keys: |
             nexa-gradle-${{ runner.os }}-v2-
+      # Step 1 (no AI code runs here): weekly encrypted backup. Only this step gets the repo token.
+      - name: Weekly backup (if due)
+        env:
+          NEXA_API: https://nexa-brain-nexa-4f99.vercel.app
+          EVO_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/evo_worker.py --backup-only
+      # Step 2: the builder. It never has the repo token, so AI-written code it builds can't reach it.
       - name: Work on NEXA's evolution queue
         env:
           NEXA_API: https://nexa-brain-nexa-4f99.vercel.app
           EVO_GRADLE: ./gradlew --daemon --build-cache --parallel
           GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g
+          EVO_IDLE: "90"
         run: python3 tools/evo_worker.py
