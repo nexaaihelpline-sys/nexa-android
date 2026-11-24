@@ -263,6 +263,15 @@ minSdk 26, compileSdk 35) with a FastAPI backend that you must NOT change here. 
 - Use only libraries already in app/build.gradle.kts unless the task truly needs a new one (then add it there).
 - Add or update a small JUnit test in app/src/test/java/... for any pure logic you add (no Android APIs in it).
 - Never touch: .github/, tools/, gradle/wrapper/, app/libs/, keys/keystores, secrets.
+- ANIMATIONS: reuse ai.nexa.beyond.ui.anim.AnimKit (Modifier.pulse/floatY/shake/bounceIn/shimmer, ConfettiBurst,
+  SparkleField, TypewriterText, AnimKit.Bouncy/EaseOutBack) instead of writing animation maths. Animations must stop
+  when off-screen (use rememberInfiniteTransition / LaunchedEffect inside the composable, never a global loop or Thread).
+- NEXA's AVATAR (the small lavender-haired girl): make her react with ai.nexa.beyond.avatar.AvatarHub.play(Gesture.X),
+  AvatarHub.emotion(Emotion.X), AvatarHub.thinking(true/false), AvatarHub.working(true/false); show her with
+  ai.nexa.beyond.avatar.LivingAvatar(Modifier.size(...)). Gestures: HI, NAMASTE, SHY, YES, NO, TILT, THINK, LAUGH, GIGGLE,
+  SORRY, SAD, SURPRISED, LOVE, HEART_HANDS, POUT, SLEEPY, CELEBRATE, WORK, PEACE, THUMBS_UP, CLAP, WINK, DANCE, SHH,
+  PROUD, IDEA, CONFUSED, EXPLAIN, POINT, JUMP. Never change her look (no new clothes/body shapes) unless the owner asks.
+- Vague request? Pick the simplest version that clearly does what the owner meant, and say in the report what you chose.
 OUTPUT FORMAT — only edit blocks, nothing else:
 ### FILE: relative/path/File.kt
 <<<<<<< SEARCH
@@ -498,6 +507,146 @@ def chunks(steps, n):
     return [steps[i:i + n] for i in range(0, len(steps), n)] or [steps]
 
 
+# ---------------------------------------------------------------- several AI helpers on one task (v0.53)
+HELPERS = int(os.environ.get("EVO_HELPERS", "3"))
+
+
+def helper_models(n):
+    """The best coding models right now (server ranks them by live health); one per helper."""
+    try:
+        r = call("GET", "/v1/evo/w/helpers", timeout=60, tries=2)
+        ms = [m for m in (r.get("helpers") or []) if isinstance(m, str)] if isinstance(r, dict) else []
+    except Exception as e:  # noqa: BLE001
+        log(f"helper list failed: {str(e)[:120]}")
+        ms = []
+    return ms[:n]
+
+
+def llm_as(prefer, role, system, prompt, max_tokens=24000):
+    r = call("POST", "/v1/evo/w/llm2", {"role": role, "system": system, "prompt": prompt, "max_tokens": max_tokens,
+                                         "prefer": prefer}, timeout=290, tries=2)
+    return r["text"], r.get("model", "?")
+
+
+def reset_ws(ws, base_sha):
+    sh(f"git reset -q --hard {base_sha} && git clean -fdq app/src", ws)
+
+
+def helper_score(compiled, judge, changed_lines, failed_edits, heals):
+    """Pure (unit-tested): one helper's fix, 0-10. Must compile; then the reviewer's mark, a small change, few retries."""
+    if not compiled:
+        return 0.0
+    s = 5.0 + 4.0 * max(0.0, min(1.0, float(judge) / 10.0))
+    s += 1.0 if changed_lines <= 150 else 0.5 if changed_lines <= 400 else 0.0
+    s -= min(1.5, 0.5 * failed_edits) + 0.5 * heals
+    return round(max(0.5, min(10.0, s)), 1)
+
+
+def parse_judge(text, ns):
+    """Pure (unit-tested): the reviewer's JSON → {candidate number: mark 0-10}; missing marks are 6."""
+    out = {n: 6.0 for n in ns}
+    try:
+        d = json.loads(re.search(r"\{.*\}", text or "", re.S).group(0)).get("scores") or {}
+        for k, v in d.items():
+            n = int(str(k).strip().lstrip("#").split()[-1])
+            if n in out:
+                out[n] = max(0.0, min(10.0, float(v)))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def helper_note(cands, best):
+    """Pure (unit-tested): the line for the owner's report (easy Hinglish, no technical words)."""
+    if not cands:
+        return ""
+    others = []
+    for c in cands:
+        if c is best:
+            continue
+        others.append(f"Helper {c['n']} {c['score']}/10" if c.get("ok") else f"Helper {c['n']} ka code chala nahi")
+    return (f"🤝 {len(cands)} AI helpers ne alag-alag fix banaye — sabse achha chuna: Helper {best['n']} ({best['score']}/10)"
+            + (". Baaki: " + ", ".join(others) if others else "") + ".")
+
+
+def run_helpers(tid, ws, req, kind, refs, plan, pmap, uses, read, rules, clock, sid, base_sha, fix_rounds):
+    """Each helper (a different AI model) writes its own complete fix; each is compiled, the reviewer marks them,
+    and the best one goes on to the full build + tests. Returns (touched, applied, note) or None (use the old path)."""
+    models = helper_models(HELPERS)
+    if len(models) < 2:
+        return None
+    progress(tid, f"{len(models)} AI helpers alag-alag code likh rahe hain{clock.tag()}")
+    cur = read_files(ws, list(dict.fromkeys(read)))
+    code_prompt = (f"{kind}:\n\"\"\"{req}\"\"\"\n\nREFERENCE ANALYSIS:\n{refs[:40000] or '(none)'}\n\nPLAN:\n{json.dumps(plan, ensure_ascii=False)[:8000]}\n\n"
+                   f"PROJECT MAP:\n{pmap[:25000]}\n\nCALL-SITES:\n{uses or '(none)'}\n\nCURRENT FILES:\n{cur}\n\nWrite the complete implementation now as edit blocks.")
+    from concurrent.futures import ThreadPoolExecutor
+    outs = []
+    with ThreadPoolExecutor(len(models)) as ex:
+        futs = [ex.submit(llm_as, m, "code", rules, code_prompt, 60000) for m in models]
+        for m, f in zip(models, futs):
+            try:
+                text, used = f.result()
+                outs.append((m, text, used))
+            except Exception as e:  # noqa: BLE001
+                outs.append((m, None, f"{m} ({str(e)[:60]})"))
+    cands = []
+    for i, (m, text, used) in enumerate(outs, 1):
+        reset_ws(ws, base_sha)
+        c = {"n": i, "model": used or m, "ok": False, "score": 0.0, "changed": 99999, "failed": 0, "heals": 0}
+        cands.append(c)
+        if not text:
+            continue
+        applied, failed, touched = apply_edits(ws, text)
+        c.update(applied=applied, failed=len(failed), touched=sorted(touched))
+        if applied == 0:
+            continue
+        before = HEALS[0]
+        ok, detail = heal(tid, ws, req, touched, clock, sid, 1, f"Helper {i}")
+        c.update(ok=ok, heals=HEALS[0] - before, errors="" if ok else detail[:800], touched=sorted(touched))
+        sh("git add -A", ws)
+        _, diff = sh(f"git -c core.quotepath=off diff --cached {base_sha} -- . ':(exclude)app/src/debug/res/values/evo_sandbox.xml'", ws)
+        patch = Path(f"/tmp/cand-{tid}-{i}.patch")
+        patch.write_text(diff if diff.endswith("\n") else diff + "\n", "utf-8")
+        c.update(patch=str(patch), diff=diff,
+                 changed=sum(1 for l in diff.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---"))))
+        progress(tid, f"Helper {i}: {'code chal gaya ✓' if ok else 'code mein galti ✗'} ({c['changed']} lines){clock.tag()}")
+    good = [c for c in cands if c["ok"]]
+    marks = {c["n"]: 6.0 for c in good}
+    if len(good) >= 2:
+        try:
+            jt, _ = llm("review", "You are NEXA's strict code reviewer. Answer with JSON only.",
+                        f"REQUEST:\n{req}\nACCEPTANCE: {json.dumps(plan.get('acceptance', []), ensure_ascii=False)}\n\n"
+                        + "\n\n".join(f"CANDIDATE {c['n']} DIFF:\n{c['diff'][:30000]}" for c in good)
+                        + "\n\nMark each candidate 0-10: does it fully and correctly do the request (wired into the UI, no "
+                          "placeholders/TODOs, nothing half-done), crash or regression risk, clean code. JSON: "
+                          "{\"scores\": {\"<candidate number>\": <0-10>}, \"why\": {\"<candidate number>\": \"one line\"}}", 4000)
+            marks = parse_judge(jt, [c["n"] for c in good])
+        except Exception as e:  # noqa: BLE001
+            log(f"review of helpers failed: {str(e)[:120]}")
+    for c in cands:
+        c["score"] = helper_score(c["ok"], marks.get(c["n"], 6.0), c["changed"], c["failed"], c["heals"])
+    if good:
+        best = max(good, key=lambda c: (c["score"], -c["changed"]))
+    else:
+        tried = [c for c in cands if c.get("patch")]
+        best = min(tried, key=lambda c: len(c.get("errors", ""))) if tried else None
+    reset_ws(ws, base_sha)
+    if not best:
+        return None
+    code, out = sh(f"git apply --whitespace=nowarn {best['patch']}", ws)
+    if code != 0:
+        log(f"best helper's patch did not apply: {out[:300]}")
+        reset_ws(ws, base_sha)
+        return None
+    touched = set(best.get("touched") or [])
+    if not best["ok"]:
+        ok, _ = heal(tid, ws, req, touched, clock, sid, fix_rounds, "Code")
+        if not ok:
+            log("no helper's code compiled even after fixing — continuing with the normal path")
+    progress(tid, f"Helper {best['n']} ka fix chuna ({best['score']}/10){clock.tag()}")
+    return touched, max(1, best.get("applied", 1)), helper_note(cands, best)
+
+
 # ---------------------------------------------------------------- task types
 def develop(task, sandbox, history, versions):
     tid, sid = task["id"], task["sandbox_id"]
@@ -545,7 +694,19 @@ def develop(task, sandbox, history, versions):
     touched, applied_total, fix_log = set(), 0, []
     rules = RULES + relevant_lessons(req + " " + " ".join(steps))
     good_phase, good_sha = 0, ""
-    for pi, phase in enumerate(phases, 1):
+    helped, team_note = None, ""
+    if len(phases) == 1 and HELPERS > 1 and size in ("small", "medium") and not LLM_STATE["quota_out"] and not clock.over(0.3):
+        try:
+            helped = run_helpers(tid, ws, req, kind, refs, plan, pmap, uses, read, rules, clock, sid, base_sha, fix_rounds)
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log(f"helpers skipped: {str(e)[:200]}")
+            reset_ws(ws, base_sha)
+            helped = None
+    if helped:
+        touched, applied_total, team_note = helped
+    for pi, phase in (enumerate(phases, 1) if not helped else []):
         if pi > 1 and LLM_STATE["quota_out"] and good_phase >= 1:
             log("AI quota ran out mid-task — keeping the finished parts"); break
         label = f"Phase {pi}/{len(phases)}" if len(phases) > 1 else "Code"
@@ -648,7 +809,7 @@ def develop(task, sandbox, history, versions):
     report = re.sub(r"`?\b[\w/.-]+\.(kt|kts|xml|java|py|gradle)\b`?", "", report)
     summary = (plan.get("title") or req[:80]) + (f" (hissa {good_phase}/{len(phases)})" if rest else "") + f" — {total} checks pass, {mins} min"
     call("POST", "/v1/evo/w/done", {"task_id": tid, "ok": True, "snap": snap, "parent_snap": parent, "summary": summary,
-                                    "report": report + f"\n\n_⏱️ {mins} min mein bana · {len(fix_log) + HEALS[0]} baar khud galti theek ki"
+                                    "report": report + (f"\n\n{team_note}" if team_note else "") + f"\n\n_⏱️ {mins} min mein bana · {len(fix_log) + HEALS[0]} baar khud galti theek ki"
                                               + (f" · 📸 {shots} screenshot" if shots else "") + "_",
                                     "diff": diff[:300000], "tests_total": total, "tests_failed": 0, "apk": apk_name, "apk_sha": apk_sha})
     if rest:
@@ -681,6 +842,8 @@ def capture_shots(tid, ws, req, plan, touched, sid, base_sha):
     prompt = (f"The owner asked: \"{req}\". You changed these UI files:\n{read_files(ws, ui[:5], 90_000)}\n\nHELPER (already exists):\n{helper}\n\n"
               "Write the COMPLETE file app/src/test/java/ai/nexa/beyond/evoshots/EvoShotTest.kt: package ai.nexa.beyond.evoshots, "
               "`class EvoShotTest : EvoShotBase()` with 1-3 `@Test fun` that each call `EvoShot.capture(\"short_name\") { ... }` showing the "
+              "changed/new UI; if the change is an ANIMATION, ALSO add one test calling `EvoShot.filmstrip(\"short_name_anim\", 6) { p -> ... }` "
+              "that draws the animation at progress p (0..1) — drive alpha/scale/offset from p, not from a clock. Show the "
               "changed/new UI as the owner would see it. Use ONLY composables that are public/internal in the files above, with FAKE sample "
               "data (no network, no database, no ViewModel that needs Android services, no navigation controller; pass simple lambdas). "
               "If a screen needs a ViewModel, render its smaller stateless pieces instead. Answer with ONLY the Kotlin file, no fences.")
